@@ -320,7 +320,9 @@ for tbl, col in (("devices", "mode text default 'qr'"), ("tenants", "oauth_acces
                  ("tenants", "wa_events_inbound integer default 0"),  # 1 = edits/deletes/reactions as inbound msgs, 0 = notes
                  ("devices", "last_open real"), ("devices", "down_alerted integer default 0"),  # device-down watchdog
                  ("tenants", "groups integer default 0"),  # 1 = WhatsApp groups go to GHL (one contact per group)
-                 ("tenants", "group_hook text"),  # URL that gets every group message as JSON (GHL Inbound Webhook trigger)
+                 ("tenants", "group_hook text"),
+                 ("group_events", "lid text default ''"),
+                 ("launch_groups", "gone integer default 0"),  # 1 = linked number not in it: link skips it  # @lid of the participant: resolves later leaves  # URL that gets every group message as JSON (GHL Inbound Webhook trigger)
                  # per-device options
                  ("devices", "main integer default 0"),  # device for new outbound conversations (else the first one)
                  ("devices", "assigned_user text"),  # GHL user id set as assignedTo on contacts the bridge creates
@@ -699,6 +701,8 @@ def handle_inbound(instance, payload):
     if call:
         return handle_call(instance, call)
     gp = groups.parse_participants(payload)
+    if payload.get("event") in ("group-participants.update", "GROUP_PARTICIPANTS_UPDATE"):  # TEMP 06/12: raw payloads to debug joins
+        log("gp raw", instance, json.dumps(payload.get("data"), ensure_ascii=False)[:1500])
     if gp:  # join/leave/promote/demote in a group
         return groups.on_participants(instance, gp)
     ack = parse_ack(payload)

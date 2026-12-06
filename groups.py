@@ -79,8 +79,18 @@ def _qj(jid):
 
 
 def group_info(dev, jid):
-    st, r = _app().evo("GET", f"/group/findGroupInfos/{dev['instance']}?groupJid={_qj(jid)}", timeout=15)
+    a = _app()
+    st, r = a.evo("GET", f"/group/findGroupInfos/{dev['instance']}?groupJid={_qj(jid)}", timeout=15)
+    if st == 404 and "item-not-found" in str(r):  # the linked number is not in that group any more
+        mark_gone(jid)
     return r if st == 200 and isinstance(r, dict) else None
+
+
+def mark_gone(jid):
+    """Launch group the linked number left / was removed from / that was deleted: the launch link never sends people there."""
+    if _app().q("select 1 from launch_groups where jid=? and not gone", jid):
+        _app().q("update launch_groups set gone=1 where jid=?", jid)
+        _app().log("launch group gone", jid)
 
 
 def create_group(dev, name, parts, announce):
@@ -179,13 +189,15 @@ def join_target(L, dev, now=None):
     with _launch_mu:
         rows = [dict(r) for r in a.q("select * from launch_groups where launch_id=? order by created", L["id"])]
         for r in rows:
-            if (r["n"] or 0) >= L["cap"]:
+            if r["gone"] or (r["n"] or 0) >= L["cap"]:
                 continue
             if now - (r["checked"] or 0) > INFO_TTL:
                 info = group_info(dev, r["jid"])
                 if info:
                     r["n"] = int(info.get("size") or len(info.get("participants") or []))
                     a.q("update launch_groups set n=?, checked=? where launch_id=? and jid=?", r["n"], now, L["id"], r["jid"])
+                elif a.q("select 1 from launch_groups where jid=? and gone", r["jid"]):
+                    continue  # just found out the linked number is not in it
             g = pick_group([r], L["cap"])
             if g and g["invite"]:
                 return g["invite"], None
@@ -416,7 +428,9 @@ def parse_participants(payload):
         x = extra.get(_s(p.get("id")), {})
         alt = _s(p.get("phoneNumber")) or _s(p.get("participantAlt")) or _s(x.get("phoneNumber"))
         phone = _app().jid_to_phone({"remoteJidAlt": alt, "remoteJid": _s(p.get("id"))}) or ""
-        people.append({"phone": phone, "name": _s(p.get("name")) or _s(p.get("notify")) or _s(x.get("name"))})
+        pid = _s(p.get("id"))
+        people.append({"phone": phone, "name": _s(p.get("name")) or _s(p.get("notify")) or _s(x.get("name")),
+                       "lid": pid if pid.endswith("@lid") else _s(p.get("lid"))})
     return gid, ev, people
 
 
@@ -446,10 +460,37 @@ def contact_name(t, phone):
     return c.get("contactName") or c.get("name") or " ".join(filter(None, [c.get("firstName"), c.get("lastName")]))
 
 
+def lid_phone(lid, rows, info):
+    """@lid -> phone from earlier events of the same person or from group metadata participants ({id, phoneNumber}), else ''."""
+    if not lid:
+        return ""
+    hit = next((r["phone"] for r in rows if r["lid"] == lid and r["phone"]), "")
+    for p in (info or {}).get("participants") or []:
+        if not hit and _s(p.get("id")) == lid:
+            hit = _app().jid_to_phone({"remoteJidAlt": _s(p.get("phoneNumber"))}) or ""
+    return hit
+
+
+def resolve_lids(t, dev, jid, ev, people):
+    """WhatsApp often sends a leave (and some joins) with only the @lid. Look it up in this tenant's stored events, then in
+    the cached metadata of that group; a join may refresh that one group's metadata (at most once per INFO_TTL, never
+    fetchAllGroups) because the newcomer is in the member list right after joining. A leaver is not, so no fetch then."""
+    if all(p["phone"] or not p.get("lid") for p in people):
+        return people
+    a = _app()
+    rows = a.q("select lid, phone from group_events where tenant_id=? and lid<>'' and phone<>'' order by at desc", t["id"])
+    info, at = meta(dev, jid, fetch=False)
+    if ev == "join" and live(dev) and time.time() - at > INFO_TTL and any(not lid_phone(p.get("lid"), rows, info) for p in people):
+        _meta.pop(jid, None)
+        info, at = meta(dev, jid)
+    return [{**p, "phone": p["phone"] or lid_phone(p.get("lid"), rows, info)} for p in people]
+
+
 def record_events(tid, jid, ev, people, now):
     a = _app()
     for p in people:
-        a.q("insert into group_events(tenant_id,jid,event,phone,name,at) values(?,?,?,?,?,?)", tid, jid, ev, p["phone"], p["name"], now)
+        a.q("insert into group_events(tenant_id,jid,event,phone,name,at,lid) values(?,?,?,?,?,?,?)", tid, jid, ev, p["phone"], p["name"],
+            now, p.get("lid") or "")
     d = GP_DELTA.get(ev, 0) * len(people)
     if d:  # the launch link trusts this count at once instead of waiting for the next INFO_TTL refresh
         a.q("update launch_groups set n=max(1, coalesce(n,1)+?), checked=? where jid=? and launch_id in "
@@ -466,10 +507,14 @@ def on_participants(instance, gp):
     if not dev:
         return
     dev = dev[0]
-    people = [p for p in people if not (p["phone"] and p["phone"] == dev["number"])]  # the linked number itself
+    me = [p for p in people if p["phone"] and p["phone"] == dev["number"]]  # the linked number itself
+    if me and ev == "leave":
+        mark_gone(jid)
+    people = [p for p in people if p not in me]
     if not people:
         return
     t = a.q("select * from tenants where id=?", dev["tenant_id"])[0]
+    people = resolve_lids(t, dev, jid, ev, people)
     people = [{**p, "name": p["name"] or contact_name(t, p["phone"])} for p in people]
     record_events(t["id"], jid, ev, people, time.time())
     row = a.q("select contact_id from contacts where tenant_id=? and phone=?", t["id"], jid)
@@ -585,11 +630,20 @@ def selfcheck():
     gp = lambda action, parts, **kw: {"event": "group-participants.update", "data": {"id": "120363@g.us", "action": action, "participants": parts, **kw}}
     bad = {"jid": {"id": "x"}, "phoneNumber": "[object Object]"}  # what 2.3.7 builds from object participants
     assert parse_participants(gp("add", [{"id": "99@lid", "phoneNumber": "15555550123@s.whatsapp.net", "admin": None}], participantsData=[bad])) == \
-        ("120363@g.us", "join", [{"phone": "+15555550123", "name": ""}])
-    assert parse_participants(gp("remove", ["15551000000@s.whatsapp.net"])) == ("120363@g.us", "leave", [{"phone": "+15551000000", "name": ""}])
+        ("120363@g.us", "join", [{"phone": "+15555550123", "name": "", "lid": "99@lid"}])
+    assert parse_participants(gp("remove", ["15551000000@s.whatsapp.net"])) == ("120363@g.us", "leave", [{"phone": "+15551000000", "name": "", "lid": ""}])
     assert parse_participants(gp("add", ["77@lid"], participantsData=[{"jid": "77@lid", "phoneNumber": "15555550122@s.whatsapp.net", "name": "Ana"}]))[2] == \
-        [{"phone": "+15555550122", "name": "Ana"}]
-    assert parse_participants(gp("add", ["77@lid"], participantsData=[{"jid": "77@lid", "phoneNumber": "77"}]))[2] == [{"phone": "", "name": ""}]
+        [{"phone": "+15555550122", "name": "Ana", "lid": "77@lid"}]
+    assert parse_participants(gp("add", ["77@lid"], participantsData=[{"jid": "77@lid", "phoneNumber": "77"}]))[2] == [{"phone": "", "name": "", "lid": "77@lid"}]
+    # REAL shape of the 18:32Z leave (Baileys 7 «leave» node without phone_number: undefined fields dropped by JSON; Evolution
+    # 2.3.7 participantsData built from the object) -> only the lid; resolved from an earlier join or the cached members
+    real = {"event": "group-participants.update", "instance": "wgb-1-x", "data": {"id": "120363000000000730@g.us",
+            "author": "5550001@lid", "action": "remove", "participants": [{"id": "5550001@lid", "admin": None}],
+            "participantsData": [{"jid": {"id": "5550001@lid", "admin": None}, "phoneNumber": "[object Object]"}]}}
+    assert parse_participants(real) == ("120363000000000730@g.us", "leave", [{"phone": "", "name": "", "lid": "5550001@lid"}])
+    assert lid_phone("5550001@lid", [{"lid": "5550001@lid", "phone": "+15555550123"}], None) == "+15555550123"
+    assert lid_phone("5550001@lid", [], {"participants": [{"id": "5550001@lid", "phoneNumber": "15555550123@s.whatsapp.net"}]}) == "+15555550123"
+    assert lid_phone("5550001@lid", [], {"participants": [{"id": "5550001@lid"}]}) == "" and lid_phone("", [], None) == ""
     assert parse_participants(gp("promote", [{"id": "15555550123@s.whatsapp.net"}]))[1] == "promote"
     assert parse_participants(gp("modify", ["1@lid"])) is None and parse_participants({"event": "call", "data": {}}) is None
     assert parse_participants({"event": "group-participants.update", "data": {"id": "34600@s.whatsapp.net", "action": "add"}}) is None
@@ -607,6 +661,9 @@ def selfcheck():
     lid = a.q("select id from launches where tenant_id=-99 and slug='sc'")[0]["id"]
     a.q("insert into launch_groups(launch_id,jid,invite,n,checked,created) values(?,'sc@g.us','',5,0,0)", lid)
     try:
+        mark_gone("sc@g.us")
+        assert a.q("select gone from launch_groups where launch_id=?", lid)[0]["gone"] == 1
+        a.q("update launch_groups set gone=0 where launch_id=?", lid)
         two = [{"phone": "+1", "name": ""}, {"phone": "+2", "name": "B"}]
         record_events(-99, "sc@g.us", "join", two, 100)
         n = lambda: dict(a.q("select n, checked from launch_groups where launch_id=?", lid)[0])
