@@ -372,13 +372,13 @@ def hooks_on(t):
     return bool((t["group_hook"] and _app().public_url(t["group_hook"])) or has_subs(t))
 
 
-def post_hooks(t, body, ref):
+def post_hooks(t, body, ref, subs=True):
     a = _app()
     url = t["group_hook"]
     if url and a.public_url(url):
         st, r = a.http("POST", url, {"User-Agent": "wa-ghl-bridge/1.0"}, body, timeout=10)
         a.log("group hook", t["id"], body["event"], ref, st)
-    for s in has_subs(t):  # Marketplace custom trigger «Mensaje nuevo en grupo de WhatsApp»: GHL applies the workflow filters
+    for s in has_subs(t) if subs else []:  # Marketplace custom trigger «Mensaje nuevo en grupo de WhatsApp»: GHL applies the workflow filters
         st, r = a.http("POST", s["target_url"], {"Authorization": "Bearer " + a.bearer(t), "Version": "2021-07-28",
                        "User-Agent": "wa-ghl-bridge/1.0"}, body, timeout=10)
         a.log("group trigger", t["id"], s["id"], body["event"], st)
@@ -458,7 +458,8 @@ def record_events(tid, jid, ev, people, now):
 
 def on_participants(instance, gp):
     """Join/leave/promote/demote -> stored event + launch count, note on the group's GHL contact (a note, not an inbound
-    message: no customer_reply workflows), and for join/leave the group hook / trigger subscriptions with event=join|leave."""
+    message: no customer_reply workflows), and for join/leave the tenant group hook with event=join|leave (never the Marketplace
+    message trigger: it would run message workflows on joins)."""
     a = _app()
     jid, ev, people = gp
     dev = a.q("select * from devices where instance=?", instance)
@@ -475,11 +476,11 @@ def on_participants(instance, gp):
     if row and row[0]["contact_id"]:
         st, r = a.ghl(t, "POST", f"/contacts/{row[0]['contact_id']}/notes", {"body": f"{note_text(ev, people)}\nDispositivo: {dev['alias']}"})
         a.log("group members", t["id"], jid, ev, len(people), "-> note", st)
-    if ev in ("join", "leave") and hooks_on(t):
+    if ev in ("join", "leave") and t["group_hook"] and a.public_url(t["group_hook"]):  # not the message trigger subs
         subj = subject(dev, jid)
         for p in people:
             body = hook_body(jid, subj, {"author": p["name"], "author_phone": p["phone"], "body": f"{GP_NOTE[ev]}: {who(p)}"})
-            post_hooks(t, {**body, "event": ev, "phone": p["phone"], "name": p["name"]}, jid)
+            post_hooks(t, {**body, "event": ev, "phone": p["phone"], "name": p["name"]}, jid, subs=False)
 
 # ---------------------------------------------------------------- panel: known groups, member CSV
 

@@ -22,7 +22,7 @@ one SQLite file. WhatsApp runs on [Evolution API](https://github.com/EvolutionAP
   and **launch links** `/l/<tenant>/<slug>` that fill announcement-only groups in order and create the next one when full.
 - **Join/leave alerts**: Evolution `GROUP_PARTICIPANTS_UPDATE` -> note on the group contact (`👋 Entró: …` / `🚪 Salió: …`,
   no workflows fired), launch counts updated at once, and a POST with `event` = `join`|`leave` + the person's phone to the
-  tenant's group hook (e.g. a GHL Inbound Webhook trigger) so workflows can tag the person.
+  tenant's group hook only (e.g. a GHL Inbound Webhook trigger; never the message trigger) so workflows can tag the person.
 - **Groups panel**: known groups with members, joins/leaves in the last 7 days, launch link, member CSV export and the
   workflow action URL. Group metadata is fetched per known group only, lazily, cached 10 min (never `fetchAllGroups`,
   which made WhatsApp answer `rate-overlimit`).
