@@ -205,7 +205,8 @@ def launch_contact(t, dev, jid, slug):
 
 
 TEAM_WHY = {"403": "su privacidad no deja que le añadan", "408": "salió hace poco de este grupo",
-            "400": "no está en WhatsApp", "404": "no está en WhatsApp", "401": "WhatsApp no deja añadirle"}
+            "400": "no está en WhatsApp", "404": "no está en WhatsApp", "451": "no está en WhatsApp",  # 451 seen 06/12 for +1 500 555 0006
+            "401": "WhatsApp no deja añadirle"}
 
 
 def team_report(nums, st, r):
@@ -870,6 +871,8 @@ def selfcheck():
     assert rep == {"15555550123": None, "15551000000": TEAM_WHY["403"], "15555550122": None}
     assert team_report(["15555550123"], 200, {"updateParticipants": [{"status": "400", "jid": "15555550123@s.whatsapp.net"}]}) == \
         {"15555550123": "no está en WhatsApp"}
+    assert team_report(["15005550006"], 200, {"updateParticipants": [{"status": "451", "jid": "15005550006@s.whatsapp.net"}]}) == \
+        {"15005550006": "no está en WhatsApp"}  # real answer 06/12 for a number without WhatsApp
     assert team_report(["1", "2"], 500, {}) == {"1": "error de WhatsApp (500)", "2": "error de WhatsApp (500)"}
     # scheduled broadcasts: panel datetime-local in Madrid time
     base = 1_796_600_000  # 2026-12-06T..Z
