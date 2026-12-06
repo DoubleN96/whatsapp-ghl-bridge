@@ -641,6 +641,12 @@ def selfcheck():
             "author": "5550001@lid", "action": "remove", "participants": [{"id": "5550001@lid", "admin": None}],
             "participantsData": [{"jid": {"id": "5550001@lid", "admin": None}, "phoneNumber": "[object Object]"}]}}
     assert parse_participants(real) == ("120363000000000730@g.us", "leave", [{"phone": "", "name": "", "lid": "5550001@lid"}])
+    # REAL shapes of the 06/12 link join (author null) and «Salir» leave (author = the leaver), fictional numbers
+    obj = {"id": "5550002@lid", "phoneNumber": "15555550124@s.whatsapp.net", "admin": None}
+    for action, author, ev in (("add", None, "join"), ("remove", "5550002@lid", "leave")):
+        pl = {"event": "group-participants.update", "instance": "wgb-1-x", "data": {"id": "120363000000000552@g.us", "author": author,
+              "participants": [obj], "action": action, "participantsData": [{"jid": obj, "phoneNumber": "[object Object]"}]}}
+        assert parse_participants(pl) == ("120363000000000552@g.us", ev, [{"phone": "+15555550124", "name": "", "lid": "5550002@lid"}])
     assert lid_phone("5550001@lid", [{"lid": "5550001@lid", "phone": "+15555550123"}], None) == "+15555550123"
     assert lid_phone("5550001@lid", [], {"participants": [{"id": "5550001@lid", "phoneNumber": "15555550123@s.whatsapp.net"}]}) == "+15555550123"
     assert lid_phone("5550001@lid", [], {"participants": [{"id": "5550001@lid"}]}) == "" and lid_phone("", [], None) == ""

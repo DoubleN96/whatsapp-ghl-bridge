@@ -701,8 +701,6 @@ def handle_inbound(instance, payload):
     if call:
         return handle_call(instance, call)
     gp = groups.parse_participants(payload)
-    if payload.get("event") in ("group-participants.update", "GROUP_PARTICIPANTS_UPDATE"):  # TEMP 06/12: raw payloads to debug joins
-        log("gp raw", instance, json.dumps(payload.get("data"), ensure_ascii=False)[:1500])
     if gp:  # join/leave/promote/demote in a group
         return groups.on_participants(instance, gp)
     ack = parse_ack(payload)
