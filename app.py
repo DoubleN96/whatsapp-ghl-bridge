@@ -8,6 +8,7 @@ Run: python app.py            (server)    |    python app.py selfcheck   (mappin
 import base64, hashlib, hmac, html, ipaddress, json, mimetypes, os, random, re, secrets, socket, sqlite3, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request
 import ui_api  # new panel: /app (SPA bundle) + /api/* JSON
+import groups  # WhatsApp groups from GHL workflows (/ghl/action/...) + launch links (/l/...)
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,11 +97,13 @@ def parse_evo(payload):
             return None  # reactions, protocol msgs, album headers, etc.
         text = "[tipo de mensaje de WhatsApp no soportado]"  # never drop a customer message silently
     from_me = bool(key.get("fromMe"))
+    body, sp = text or "", None
     if group and not from_me and not ev:  # sign each group message with its author
         sp = jid_to_phone({"remoteJid": key.get("participantAlt") or key.get("participant") or ""})
         who = " ".join(filter(None, [d.get("pushName"), sp and f"({sp})"])) or "?"
         text = f"{who}: {text}" if text else who  # media-only: just the author, no dangling colon
     return {"phone": phone, "name": "" if from_me or group else d.get("pushName") or "", "text": text or "",
+            "body": body, "author": (d.get("pushName") or "") if group and not from_me else "", "author_phone": sp or "",
             "media_b64": b64 if mime else None, "mime": mime, "filename": fname, "wa_id": key.get("id"),
             "from_me": from_me, "ts": int(d.get("messageTimestamp") or 0), "event": ev, "ad": ad_info(d, m)}
 
@@ -301,6 +304,13 @@ create table if not exists devices(id integer primary key, tenant_id integer, in
 create table if not exists contacts(tenant_id integer, phone text, contact_id text, conversation_id text,
   device_id integer, primary key(tenant_id, phone));
 create table if not exists seen(msg_id text primary key, at real);
+create table if not exists launches(id integer primary key, tenant_id integer, slug text, name text, device_id integer,
+  cap integer, announce integer default 1, created real, unique(tenant_id, slug));
+create table if not exists launch_groups(launch_id integer, jid text, invite text, n integer default 1, checked real default 0,
+  created real, primary key(launch_id, jid));
+create table if not exists trigger_subs(id text primary key, tenant_id integer, target_url text, created real);
+create table if not exists group_events(tenant_id integer, jid text, event text, phone text, name text, at real);
+create index if not exists group_events_t on group_events(tenant_id, at);
 """)
 for tbl, col in (("devices", "mode text default 'qr'"), ("tenants", "oauth_access text"),
                  ("tenants", "oauth_refresh text"), ("tenants", "oauth_exp real"),
@@ -310,6 +320,7 @@ for tbl, col in (("devices", "mode text default 'qr'"), ("tenants", "oauth_acces
                  ("tenants", "wa_events_inbound integer default 0"),  # 1 = edits/deletes/reactions as inbound msgs, 0 = notes
                  ("devices", "last_open real"), ("devices", "down_alerted integer default 0"),  # device-down watchdog
                  ("tenants", "groups integer default 0"),  # 1 = WhatsApp groups go to GHL (one contact per group)
+                 ("tenants", "group_hook text"),  # URL that gets every group message as JSON (GHL Inbound Webhook trigger)
                  # per-device options
                  ("devices", "main integer default 0"),  # device for new outbound conversations (else the first one)
                  ("devices", "assigned_user text"),  # GHL user id set as assignedTo on contacts the bridge creates
@@ -687,6 +698,9 @@ def handle_inbound(instance, payload):
     call = parse_call(payload)
     if call:
         return handle_call(instance, call)
+    gp = groups.parse_participants(payload)
+    if gp:  # join/leave/promote/demote in a group
+        return groups.on_participants(instance, gp)
     ack = parse_ack(payload)
     if ack:
         dev = q("select tenant_id from devices where instance=?", instance)
@@ -707,6 +721,8 @@ def handle_inbound(instance, payload):
     if msg["from_me"] and not dev["outbound_capture"]:
         return  # device option: messages typed on the phone are not recorded in GHL
     t = q("select * from tenants where id=?", dev["tenant_id"])[0]
+    if is_group(msg["phone"]) and (t["group_hook"] or groups.has_subs(t)) and not msg.get("event") and claim("hook:" + (msg["wa_id"] or secrets.token_hex(6))):
+        groups.fire_hook(t, dev, msg)  # workflow trigger for group messages, also when groups stay out of the CRM
     if is_group(msg["phone"]) and not t["groups"]:
         return  # groups are opt-in per tenant (a personal number would flood the CRM)
     if held(t, msg["phone"]):
@@ -1149,11 +1165,11 @@ def evo_create(inst, qrcode=True):
                     "events": EVO_EVENTS}})
 
 
-EVO_EVENTS = ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "CONNECTION_UPDATE", "QRCODE_UPDATED", "CALL"]
+EVO_EVENTS = ["MESSAGES_UPSERT", "MESSAGES_UPDATE", "CONNECTION_UPDATE", "QRCODE_UPDATED", "CALL", "GROUP_PARTICIPANTS_UPDATE"]
 
 
 def ensure_webhooks():
-    """Existing instances were created without CALL / MESSAGES_UPDATE: re-set their webhook once at boot (idempotent)."""
+    """Existing instances were created without CALL / MESSAGES_UPDATE / GROUP_PARTICIPANTS_UPDATE: re-set their webhook once at boot (idempotent)."""
     for d in q("select instance from devices"):
         st, r = evo("POST", f"/webhook/set/{d['instance']}", {"webhook": {
             "enabled": True, "url": f"{SELF_URL}/evo/{HOOK_TOKEN}", "byEvents": False, "base64": True, "events": EVO_EVENTS}})
@@ -1319,6 +1335,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200 if h["ok"] else 503, json.dumps(h), "application/json", [("Cache-Control", "no-store")])
         if path == "/app" or path.startswith("/api/"):
             return ui_api.handle(self, "GET", path)
+        if path.startswith("/l/") and groups.handle(self, "GET", path):
+            return
         if path == "/" or (path == "/login" and "classic" not in p.query):
             return self.redirect("/app")  # new panel; classic pages: /login?classic, /classic, /admin
         if path.startswith("/m/") and re.fullmatch(r"/m/[\w-]{20,}\.\w+", path):
@@ -1465,6 +1483,8 @@ class H(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path.startswith("/api/"):
             return ui_api.handle(self, "POST", path)
+        if path.startswith(("/ghl/action/", "/ghl/mkt/")):
+            return groups.handle(self, "POST", path) or self.send(404, "not found")
         if path == f"/evo/{HOOK_TOKEN}" and HOOK_TOKEN:
             try:
                 payload = self.form()
@@ -1814,6 +1834,10 @@ def selfcheck():
     now = 1_800_000_000
     assert not stale(now - 600, now) and not stale(now - 3600 * 6, now) and not stale(0, now)  # late deliveries survive
     assert stale(now - 86400 - 1, now)
+    r = parse_evo(up({"remoteJid": "120363000@g.us", "participant": "15555550123@s.whatsapp.net", "fromMe": False, "id": "G1"},
+                     {"conversation": "hola grupo"}, pushName="Ana"))
+    assert r["text"] == "Ana (+15555550123): hola grupo" and r["body"] == "hola grupo" and r["author"] == "Ana" and r["author_phone"] == "+15555550123"
+    groups.selfcheck()
     print("selfcheck OK")
 
 

@@ -46,7 +46,9 @@ def handle(h, method, path):
         if not t:
             return _json(h, 401, {"error": "auth"})
         return _json(h, 200, {"role": "tenant", "username": t["username"], "name": t["name"], "location_id": t["location_id"],
-                              "plan": t["plan"], "device_limit": t["device_limit"], "provider_mode": app.provider_mode(t)})
+                              "plan": t["plan"], "device_limit": t["device_limit"], "provider_mode": app.provider_mode(t),
+                              # GHL workflow 'Webhook' action URL for WhatsApp groups: + /send|create|add|remove|announce|launch
+                              "group_action_url": f"{app.PUBLIC_URL}/ghl/action/{t['id']}/{app.groups.action_key(app.SECRET, t['id'])}"})
     if path.startswith("/api/admin/"):
         return _admin(h, app, method, path, body) if w == "admin" else _json(h, 404, {"error": "not found"})
     t = h.tenant()
@@ -66,6 +68,11 @@ def _admin(h, app, method, path, f):
         app.q("update tenants set device_limit=?, plan=? where id=?", limit, plan, int(m.group(1)))
         if "events_inbound" in f:  # edits/deletes/reactions: False = contact notes (default), True = inbound messages
             app.q("update tenants set wa_events_inbound=? where id=?", 1 if f["events_inbound"] else 0, int(m.group(1)))
+        if "group_hook" in f:  # group messages -> this URL (GHL Inbound Webhook trigger); "" = off
+            hook = str(f["group_hook"] or "").strip()
+            if hook and not (hook.startswith("https://") and app.public_url(hook)):
+                return _json(h, 400, {"error": "La URL del webhook de grupos debe ser https y pública."})
+            app.q("update tenants set group_hook=? where id=?", hook or None, int(m.group(1)))
         return _json(h, 200, {"ok": True})
     if path != "/api/admin/tenants":
         return _json(h, 404, {"error": "not found"})
@@ -96,6 +103,16 @@ def _tenant(h, app, t, method, path, f):
     if path == "/api/users" and method == "GET":  # GHL users of the location, for 'Asignar a'
         users = app.ghl_users(t)
         return _json(h, 200, {"users": users}) if users is not None else _json(h, 502, {"error": "GHL no deja leer los usuarios de la subcuenta."})
+    if path == "/api/groups" and method == "GET":  # known groups: members, joins/leaves 7 d, launch link
+        return _json(h, 200, {"groups": app.groups.panel_groups(t)})
+    m = re.fullmatch(r"/api/groups/([0-9-]{5,40}@g\.us)/members\.csv", path)
+    if m and method == "GET":
+        csv = app.groups.members_csv(t, m.group(1))
+        if csv is None:
+            return _json(h, 404, {"error": "No se pudo leer ese grupo ahora (número desconectado o grupo desconocido)."})
+        name = f"miembros-{m.group(1).split('@')[0]}.csv"
+        return h.send(200, csv.encode("utf-8-sig"), "text/csv; charset=utf-8",
+                      [("Content-Disposition", f'attachment; filename="{name}"'), ("Cache-Control", "no-store")]) or True
     if path == "/api/devices":
         if method == "GET":
             devs = app.q("select * from devices where tenant_id=? order by id", t["id"])
