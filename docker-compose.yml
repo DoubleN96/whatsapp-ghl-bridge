@@ -63,5 +63,6 @@ services:
     volumes: [bridge-data:/data]
     ports: ["${BRIDGE_PORT:-8000}:8000"]
     depends_on: [evolution-api]
+    mem_limit: 1536m   # local Whisper model (voice-note transcription) needs ~1 GB on top of the bridge
 
 volumes: {evo-pg: {}, evo-redis: {}, evo-instances: {}, bridge-data: {}}

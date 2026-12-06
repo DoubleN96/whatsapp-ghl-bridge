@@ -18,7 +18,8 @@ def _dev_json(app, d, state):
     # conversations = contacts whose latest WhatsApp traffic went through this device
     n = app.q("select count(*) n from contacts where device_id=?", d["id"])[0]["n"]
     return {"id": d["id"], "alias": d["alias"], "number": d["number"], "status": state, "mode": d["mode"], "conversations": n,
-            "assigned_user": d["assigned_user"], **{k: bool(d[k]) for k in FLAGS}}
+            "assigned_user": d["assigned_user"], "last_open": d["last_open"], "created": d["created"],  # epoch s, watchdog/insert
+            **{k: bool(d[k]) for k in FLAGS}}
 
 
 FLAGS = ("lead_capture", "main", "ads_data", "transcriptions", "outbound_capture", "show_source_in", "show_source_out")

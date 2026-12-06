@@ -27,7 +27,8 @@ GHL_CLIENT_ID, GHL_CLIENT_SECRET = os.environ.get("GHL_CLIENT_ID", ""), os.envir
 GHL_PROVIDER_ID = os.environ.get("GHL_PROVIDER_ID", "")  # custom provider (own channel in the composer)
 GHL_SMS_PROVIDER_ID = os.environ.get("GHL_SMS_PROVIDER_ID", "")  # SMS-replacement provider (selectable as default SMS)
 APP_NAME = os.environ.get("APP_NAME", "WhatsApp Connect")
-PROVIDER_NAME = os.environ.get("GHL_PROVIDER_NAME", "WhatsApp")  # name you gave the SMS provider in GHL
+PROVIDER_NAME = os.environ.get("GHL_PROVIDER_NAME", "WhatsApp App")  # name you gave the SMS provider in GHL
+GHL_CALL_PROVIDER_ID = os.environ.get("GHL_CALL_PROVIDER_ID", "")  # Call-type provider: voice notes as voicemail + player
 GHL_PUBKEY = base64.b64decode("MCowBQYDK2VwAyEAi2HR1srL4o18O8BRa7gVJY7G7bupbN3H9AwJrHCDiOg=")[-32:]  # X-GHL-Signature (Ed25519)
 PREFIX = "wgb"  # every instance we create is named wgb-...; we never touch any other instance
 
@@ -491,24 +492,37 @@ def ghl_users(t):
     return None
 
 
-GEMINI_KEY, GEMINI_MODEL = os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+_whisper, _whisper_mu = [], threading.Lock()
 
 
 def transcribe(b64, mime):
-    """Voice note -> text with Gemini's free tier (AI Studio key without billing), or None. ponytail: free tier =
-    rate-limited and Google may use the audio to improve its products; swap for a paid/local engine if that matters."""
-    if not GEMINI_KEY:
-        return None
-    st, r = http("POST", f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-                 {"x-goog-api-key": GEMINI_KEY}, {"contents": [{"parts": [
-                     {"inline_data": {"mime_type": mime, "data": b64}},
-                     {"text": "Transcribe this WhatsApp voice note verbatim in its original language. Reply with the transcription only."}]}]},
-                 timeout=45)
+    """Voice note -> text with local Whisper (faster-whisper, CPU int8, 2 threads, one note at a time), or None.
+    Audio never leaves the server. Model is downloaded on first use into DATA/whisper (persistent volume)."""
+    os.environ.setdefault("HF_HOME", os.path.join(DATA, "hf"))  # container user has no writable $HOME cache
     try:
-        return r["candidates"][0]["content"]["parts"][0]["text"].strip() or None
-    except (KeyError, IndexError, TypeError):
-        log("transcription failed", st, str(r)[:200])
+        from faster_whisper import WhisperModel
+    except ImportError:
         return None
+    path = os.path.join(DATA, "media", "tx-" + secrets.token_hex(8))
+    with _whisper_mu:
+        try:
+            if not _whisper:
+                _whisper.append(WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=2,
+                                             download_root=os.path.join(DATA, "whisper")))
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(b64))
+            import numpy  # decode with ffmpeg (PyAV's open() signature drifts between versions)
+            pcm = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", path, "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+                                 capture_output=True, timeout=60, check=True).stdout
+            segs, _ = _whisper[0].transcribe(numpy.frombuffer(pcm, numpy.float32), beam_size=1, vad_filter=True)
+            return " ".join(x.text.strip() for x in segs).strip() or None
+        except Exception as e:  # never lose the message because transcription broke
+            log("transcription failed", repr(e)[:200])
+            return None
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
 
 # ---------------------------------------------------------------- bridge logic
 
@@ -741,6 +755,13 @@ def post_inbound(instance, t, dev, msg):
             return
         if media:  # uploaded per conversation (a re-resolved contact gets its own copy)
             body["attachments"] = [media_url(t, conv, media, msg["mime"], msg["filename"])]
+        call = voice_call_body(t, dev, msg, body) if media else None
+        if call:  # voice note -> voicemail bubble with player (GHL mobile shows SMS audio as a blank file)
+            st, r = ghl(t, "POST", "/conversations/messages/inbound", {**call, "conversationId": conv})
+            if st < 300:  # the Call bubble hides its text: transcript/caption follow as a plain message (keeps workflows)
+                body = {**{k: v for k, v in body.items() if k != "attachments"}, "message": call["message"]}
+            else:
+                log("voice note as Call refused", instance, st, str(r)[:200], "-> SMS-type with attachment")
         st, r = ghl(t, "POST", "/conversations/messages/inbound", {**body, "conversationId": conv})
         retry = inbound_fallback(body, st)
         if retry:  # SMS provider refused (not installed / no access): don't lose the message, post via the Custom provider
@@ -758,6 +779,18 @@ def post_inbound(instance, t, dev, msg):
         ghl(t, "POST", f"/contacts/{cid}/tags", {"tags": ["[whatsapp] - ads"]})
         log("ad referral", instance, cid, msg["ad"].get("ctwa"))
     log("outbound-from-phone" if msg["from_me"] else "inbound", instance, "->", st, r.get("messageId"))
+
+
+def voice_call_body(t, dev, msg, body):
+    """Inbound 1:1 voice note -> GHL type-Call message ('Voicemail' with an audio player, like call recordings) through
+    the Call-type provider, or None. Needs that provider installed in the location (new installs tick it at consent);
+    if GHL refuses, post_inbound falls back to the SMS-type post with the attachment."""
+    if not (GHL_CALL_PROVIDER_ID and provider_mode(t) and body.get("attachments")) or msg["from_me"] \
+            or is_group(msg["phone"]) or not (msg["mime"] or "").startswith("audio/"):
+        return None
+    return {"type": "Call", "conversationProviderId": GHL_CALL_PROVIDER_ID, "direction": "inbound",
+            "message": body["message"].strip() or "🎙️ Nota de voz", "attachments": body["attachments"],
+            "call": {"from": msg["phone"], "to": dev["number"] or "", "status": "voicemail"}}
 
 
 def stale_cache(st):
@@ -1181,7 +1214,7 @@ def pairing_code(dev, number):
     so: never if open; otherwise delete -> recreate qrcode:false -> connect?number=. Each call = new code."""
     num = to_wa_number(number)
     if not 8 <= len(num) <= 15:
-        return None, "Número no válido: escríbelo con prefijo de país, p. ej. 34600111222."
+        return None, "Número no válido: escríbelo con prefijo de país, p. ej. 15555550123."
     if device_status(dev) == "open":
         return None, "Este dispositivo ya está conectado."
     if not dev["instance"].startswith(PREFIX + "-"):
@@ -1390,7 +1423,7 @@ class H(BaseHTTPRequestHandler):
             f"if(r.code)document.getElementById('code').textContent=r.code.slice(0,4)+'-'+r.code.slice(4)}}catch(e){{}}}},3000)</script>"
             if code else "") + \
             f"<form class=card method=post action=/pair/{d['id']}><p>Número del WhatsApp a vincular, con prefijo de país:</p>" \
-            f"<p><input name=number inputmode=tel required placeholder='34600111222' value='{E(number)}'> " \
+            f"<p><input name=number inputmode=tel required placeholder='15555550123' value='{E(number)}'> " \
             f"<button>{'Nuevo código' if code else 'Obtener código'}</button></p></form>" \
             f"<p><a href=/pair/{d['id']}>Comprobar si ya está conectado</a> · <a href=/connect/{d['id']}>Usar QR</a> · <a href=/>Volver</a></p>"
         self.send(200, page("Vincular con código · " + d["alias"], body, t["username"]))
@@ -1512,6 +1545,7 @@ class H(BaseHTTPRequestHandler):
 
 
 def selfcheck():
+    global GHL_CALL_PROVIDER_ID, GHL_PROVIDER_ID
     assert media_ext("text/html", "x.html") == ".bin" and media_ext("image/svg+xml", "a.svg") == ".bin"
     assert media_ext("application/xml", "a.xhtml") == ".bin" and media_ext("", "") == ".bin"
     assert media_ext("image/jpeg", "") == ".jpg" and media_ext("audio/ogg; codecs=opus", "") == ".ogg"
@@ -1521,29 +1555,29 @@ def selfcheck():
     assert claim(k) and not claim(k)  # second delivery of the same wa_id is rejected
     q("delete from seen where msg_id=?", k)
     up = lambda key, msg, **kw: {"event": "messages.upsert", "instance": "wgb-1-x", "data": {"key": key, "message": msg, **kw}}
-    r = parse_evo(up({"remoteJid": "34600111222@s.whatsapp.net", "fromMe": False, "id": "A"}, {"conversation": "hola"}, pushName="Ana"))
-    assert r["phone"] == "+34600111222" and r["text"] == "hola" and r["name"] == "Ana" and r["media_b64"] is None
-    r = parse_evo(up({"remoteJid": "34600111222@s.whatsapp.net", "fromMe": True, "id": "B"}, {"conversation": "x"},
+    r = parse_evo(up({"remoteJid": "15555550123@s.whatsapp.net", "fromMe": False, "id": "A"}, {"conversation": "hola"}, pushName="Ana"))
+    assert r["phone"] == "+15555550123" and r["text"] == "hola" and r["name"] == "Ana" and r["media_b64"] is None
+    r = parse_evo(up({"remoteJid": "15555550123@s.whatsapp.net", "fromMe": True, "id": "B"}, {"conversation": "x"},
                      pushName="Owner", messageTimestamp=1796376000))
-    assert r["from_me"] and r["phone"] == "+34600111222" and r["name"] == "" and r["ts"] == 1796376000
-    r = parse_evo(up({"remoteJid": "1203630@g.us", "participant": "34600111222@s.whatsapp.net", "id": "G"},
+    assert r["from_me"] and r["phone"] == "+15555550123" and r["name"] == "" and r["ts"] == 1796376000
+    r = parse_evo(up({"remoteJid": "1203630@g.us", "participant": "15555550123@s.whatsapp.net", "id": "G"},
                      {"conversation": "fuga en el baño"}, pushName="Ana"))
-    assert r["phone"] == "1203630@g.us" and r["name"] == "" and r["text"] == "Ana (+34600111222): fuga en el baño"
-    r = parse_evo(up({"remoteJid": "1203630@g.us", "participant": "34600111222@s.whatsapp.net", "id": "G2"},
+    assert r["phone"] == "1203630@g.us" and r["name"] == "" and r["text"] == "Ana (+15555550123): fuga en el baño"
+    r = parse_evo(up({"remoteJid": "1203630@g.us", "participant": "15555550123@s.whatsapp.net", "id": "G2"},
                      {"imageMessage": {"mimetype": "image/jpeg"}}, pushName="Ana", base64="eA=="))
-    assert r["text"] == "Ana (+34600111222)" and r["mime"] == "image/jpeg"
+    assert r["text"] == "Ana (+15555550123)" and r["mime"] == "image/jpeg"
     assert to_mp3(None) is None and to_mp3("/x/a.jpg") == "/x/a.jpg"
     r = parse_evo(up({"remoteJid": "1203630@g.us", "participant": "77@lid", "fromMe": True, "id": "H"}, {"conversation": "voy"}))
     assert r["from_me"] and r["text"] == "voy" and to_wa_number(r["phone"]) == "1203630@g.us"
     assert to_wa_number("+34 600-111") == "34600111"
     assert parse_evo(up({"remoteJid": "status@broadcast"}, {"conversation": "s"})) is None
-    r = parse_evo(up({"remoteJid": "999@lid", "remoteJidAlt": "15005550006@s.whatsapp.net"}, {"extendedTextMessage": {"text": "lid"}}))
-    assert r["phone"] == "+15005550006" and r["text"] == "lid"
+    r = parse_evo(up({"remoteJid": "999@lid", "remoteJidAlt": "15555550111@s.whatsapp.net"}, {"extendedTextMessage": {"text": "lid"}}))
+    assert r["phone"] == "+15555550111" and r["text"] == "lid"
     assert parse_evo(up({"remoteJid": "999@lid"}, {"conversation": "sin número"})) is None
-    r = parse_evo(up({"remoteJid": "34600111222@s.whatsapp.net"}, {"imageMessage": {"caption": "foto", "mimetype": "image/jpeg"}}, base64="AAAA"))
+    r = parse_evo(up({"remoteJid": "15555550123@s.whatsapp.net"}, {"imageMessage": {"caption": "foto", "mimetype": "image/jpeg"}}, base64="AAAA"))
     assert r["mime"] == "image/jpeg" and r["text"] == "foto" and r["media_b64"] == "AAAA"
-    assert parse_evo(up({"remoteJid": "34600111222@s.whatsapp.net"}, {"reactionMessage": {"text": "👍"}}))["text"] == "👍 Reacción a un mensaje"
-    assert parse_evo(up({"remoteJid": "34600111222@s.whatsapp.net"}, {"reactionMessage": {"text": ""}})) is None  # reaction removed
+    assert parse_evo(up({"remoteJid": "15555550123@s.whatsapp.net"}, {"reactionMessage": {"text": "👍"}}))["text"] == "👍 Reacción a un mensaje"
+    assert parse_evo(up({"remoteJid": "15555550123@s.whatsapp.net"}, {"reactionMessage": {"text": ""}})) is None  # reaction removed
     assert parse_evo({"event": "connection.update", "data": {}}) is None
     pe = lambda msg, **kw: parse_evo(up({"remoteJid": "15555550100@s.whatsapp.net", "id": "W"}, msg, **kw))
     img = {"imageMessage": {"caption": "álbum", "mimetype": "image/jpeg"}}
@@ -1603,12 +1637,12 @@ def selfcheck():
     if oa:  # provider mode: only failed default-SMS sends, and never when we are the default SMS provider
         assert poll_types({"hold_allow": None, "oauth_refresh": oa, "sms_type": 0}) == ("TYPE_SMS",)
         assert poll_types({"hold_allow": None, "oauth_refresh": oa, "sms_type": 1}) is None
-    assert to_wa_number("+34 600-111 222") == "34600111222"
+    assert to_wa_number("+1 555-555 0123") == "15555550123"
     assert unsign(sign("t:1")) == "t:1" and unsign("t:2" + sign("t:1")[3:]) is None and unsign("x|1|y") is None
     h = hash_pw("correct horse")
     assert check_pw("correct horse", h) and not check_pw("wrong", h)
-    assert not held({"hold_allow": None}, "+34600111222") and held({"hold_allow": ""}, "+34600111222")
-    assert not held({"hold_allow": "+15005550006,+34600111222"}, "+34600111222")
+    assert not held({"hold_allow": None}, "+15555550123") and held({"hold_allow": ""}, "+15555550123")
+    assert not held({"hold_allow": "+15555550110,+15555550123"}, "+15555550123")
     if GHL_SMS_PROVIDER_ID:
         assert provider_body({"sms_type": 1})["conversationProviderId"] == GHL_SMS_PROVIDER_ID
     assert provider_body({"sms_type": 0})["type"] == "Custom"
@@ -1618,6 +1652,21 @@ def selfcheck():
         assert inbound_fallback(b, 201) is None and inbound_fallback(b, 500) is None
         assert inbound_fallback({"type": "Custom", "conversationProviderId": GHL_PROVIDER_ID}, 401) is None
     assert new_tenant_sms_type() == (1 if GHL_SMS_PROVIDER_ID else 0)
+    # voice note -> Call-type body only for inbound 1:1 audio with an attachment
+    saved = GHL_CALL_PROVIDER_ID, GHL_PROVIDER_ID
+    GHL_CALL_PROVIDER_ID, GHL_PROVIDER_ID = "CALLP", GHL_PROVIDER_ID or "P"
+    vt, vd, vb = {"oauth_refresh": "x"}, {"number": "+15555550111"}, {"message": " ", "attachments": ["https://x/a.mp3"]}
+    vm = {"phone": "+15555550123", "mime": "audio/ogg; codecs=opus", "from_me": False}
+    vc = voice_call_body(vt, vd, vm, vb)
+    assert vc["type"] == "Call" and vc["conversationProviderId"] == "CALLP" and vc["message"] == "🎙️ Nota de voz"
+    assert vc["call"] == {"from": "+15555550123", "to": "+15555550111", "status": "voicemail"} and vc["attachments"] == vb["attachments"]
+    assert voice_call_body(vt, vd, {**vm, "from_me": True}, vb) is None
+    assert voice_call_body(vt, vd, {**vm, "mime": "image/jpeg"}, vb) is None
+    assert voice_call_body(vt, vd, {**vm, "phone": "1203@g.us"}, vb) is None
+    assert voice_call_body(vt, vd, vm, {"message": "x"}) is None
+    GHL_CALL_PROVIDER_ID = ""
+    assert voice_call_body(vt, vd, vm, vb) is None
+    GHL_CALL_PROVIDER_ID, GHL_PROVIDER_ID = saved
     # device tags, lowercase like GHL stores them
     assert device_tags({"alias": "Main"}, False) == ["[device] - main"]
     assert device_tags({"alias": " Ana Sales - Captación "}, True) == ["[device] - ana sales - captación", "[whatsapp] - lead capture"]
@@ -1634,18 +1683,17 @@ def selfcheck():
     assert with_source("ok", {**sd, "show_source_out": 1, "alias": ""}, True) == "[default] ok"
     assert main_device([]) is None and main_device([{"id": 1, "main": 0}, {"id": 2, "main": 0}])["id"] == 1
     assert main_device([{"id": 1, "main": 0}, {"id": 2, "main": 1}])["id"] == 2
-    assert transcribe("AA", "audio/ogg") is None or GEMINI_KEY  # no key -> no call, no text
     # calls: Baileys WACallEvent via Evolution `call` webhook
-    cev = lambda **d: {"event": "call", "instance": "wgb-1-x", "data": {"id": "C1", "from": "34600111222@s.whatsapp.net",
-                                                                        "chatId": "34600111222@s.whatsapp.net", "date": "2026-12-04T17:02:00.000Z", **d}}
+    cev = lambda **d: {"event": "call", "instance": "wgb-1-x", "data": {"id": "C1", "from": "15555550123@s.whatsapp.net",
+                                                                        "chatId": "15555550123@s.whatsapp.net", "date": "2026-12-04T17:02:00.000Z", **d}}
     assert parse_call(cev(status="offer")) is None and parse_call(cev(status="ringing")) is None
     c = parse_call(cev(status="timeout"))
-    assert c == {"id": "C1", "phone": "+34600111222", "outcome": "perdida", "video": False, "ts": 1796403720.0}
+    assert c == {"id": "C1", "phone": "+15555550123", "outcome": "perdida", "video": False, "ts": 1796403720.0}
     assert call_text(c) == "📞 Llamada de WhatsApp entrante · 4/12/26, 18:02 · perdida"
     assert parse_call(cev(status="reject", isVideo=True))["outcome"] == "rechazada"
     assert call_text(parse_call(cev(status="accept", isVideo=True))).startswith("📞 Videollamada de WhatsApp entrante")
     assert parse_call(cev(status="terminate"))["outcome"] == "perdida"
-    assert parse_call(cev(status="timeout", **{"from": "999@lid", "chatId": "999@lid", "callerPn": "15005550006@s.whatsapp.net"}))["phone"] == "+15005550006"
+    assert parse_call(cev(status="timeout", **{"from": "999@lid", "chatId": "999@lid", "callerPn": "15555550111@s.whatsapp.net"}))["phone"] == "+15555550111"
     assert parse_call(cev(status="timeout", **{"from": "999@lid", "chatId": "999@lid"})) is None
     assert parse_call(cev(status="timeout", isGroup=True)) is None
     assert parse_call({"event": "messages.upsert", "data": {"status": "timeout", "id": "x"}}) is None
@@ -1715,7 +1763,7 @@ def selfcheck():
     assert "evolution" in health(deep=True)  # deep check reports Evolution (unreachable in the build env -> ok False)
     fake = lambda ips: (lambda h, port, proto=0: [(2, 1, 6, "", (ip, port)) for ip in ips])
     assert public_url("https://static-assets.internal.usercontent.site/a.jpg", fake(["34.1.2.3"]))
-    assert not public_url("http://169.254.169.254/hetzner/v1/metadata", fake(["169.254.169.254"]))
+    assert not public_url("http://169.254.169.254/latest/meta-data", fake(["169.254.169.254"]))
     assert not public_url("http://evo-postgres:5432/", fake(["172.20.0.5"])) and not public_url("https://x.io/", fake(["34.1.2.3", "10.0.0.1"]))
     assert not public_url("file:///etc/passwd") and not public_url("gopher://x/") and not public_url("http://[::1]/", fake(["::1"]))
     assert send_wa({"instance": "wgb-1-x"}, "+1555", {"attachments": ["http://127.0.0.1:8080/instance/fetchInstances"]})[0] == 400
