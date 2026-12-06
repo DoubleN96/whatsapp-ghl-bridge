@@ -4,7 +4,7 @@ The app module is taken from the handler's class (`sys.modules[type(h).__module_
 runs as __main__ we share its DB connection and in-memory state (_pair codes) instead of re-importing it.
 Login/logout stay on app.py's /login and /logout (same cookie, same throttle).
 """
-import json, os, re, sys, time
+import json, os, re, sys, threading, time
 
 BUNDLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "index.html")
 
@@ -42,19 +42,65 @@ def handle(h, method, path):
     if path == "/api/me":
         if w == "admin":
             return _json(h, 200, {"role": "admin", "username": app.ADMIN_USER})
-        t = h.tenant()
+        t, access, user = h.member()
         if not t:
             return _json(h, 401, {"error": "auth"})
-        return _json(h, 200, {"role": "tenant", "username": t["username"], "name": t["name"], "location_id": t["location_id"],
+        return _json(h, 200, {"role": "tenant", "access": access, "user": user, "username": t["username"], "name": t["name"],
+                              "location_id": t["location_id"], "team_numbers": t["team_numbers"] or "",
                               "plan": t["plan"], "device_limit": t["device_limit"], "provider_mode": app.provider_mode(t),
                               # GHL workflow 'Webhook' action URL for WhatsApp groups: + /send|create|add|remove|announce|launch
                               "group_action_url": f"{app.PUBLIC_URL}/ghl/action/{t['id']}/{app.groups.action_key(app.SECRET, t['id'])}"})
     if path.startswith("/api/admin/"):
         return _admin(h, app, method, path, body) if w == "admin" else _json(h, 404, {"error": "not found"})
-    t = h.tenant()
+    t, access, user = h.member()
     if not t:
         return _json(h, 404, {"error": "not found"})
+    shared = _shared(h, app, t, user, method, path, body)  # operators: view groups/launches and send
+    if shared is not None:
+        return shared
+    if access != "admin" and (method == "POST" or path == "/api/members"):
+        return _json(h, 403, {"error": "Solo un administrador puede cambiar esto."})
     return _tenant(h, app, t, method, path, body)
+
+
+def _shared(h, app, t, user, method, path, f):
+    """Endpoints every panel user of the tenant may use. None = not one of them."""
+    if path == "/api/schedules":
+        if method == "GET":
+            return _json(h, 200, {"schedules": app.groups.list_schedules(t)})
+        st, out = app.groups.add_schedule(t, user, f)
+        return _json(h, st, out)
+    m = re.fullmatch(r"/api/schedules/(\d+)/cancel", path)
+    if m and method == "POST":
+        app.q("update schedules set status='cancelled' where id=? and tenant_id=? and status='pending'", int(m.group(1)), t["id"])
+        return _json(h, 200, {"ok": True})
+    return None
+
+
+def _members(h, app, t, method, path, f):
+    """Panel users of the tenant (admin only). The tenant's own login is the first admin and cannot be removed."""
+    if path == "/api/members" and method == "GET":
+        rows = app.q("select id, username, role, created from users where tenant_id=? order by id", t["id"])
+        return _json(h, 200, {"members": [{"id": 0, "username": t["username"], "role": "admin", "owner": True}] +
+                              [{**dict(r), "owner": False} for r in rows]})
+    if path == "/api/members" and method == "POST":
+        u, pw, role = str(f.get("username") or "").strip(), str(f.get("password") or ""), str(f.get("role") or "operator")
+        if not re.fullmatch(r"[A-Za-z0-9._@-]{3,60}", u) or role not in ("admin", "operator"):
+            return _json(h, 400, {"error": "Usuario de 3-60 caracteres (letras, números, . _ @ -) y rol admin u operador."})
+        if len(pw) < 10:
+            return _json(h, 400, {"error": "La contraseña debe tener al menos 10 caracteres."})
+        if u == app.ADMIN_USER or app.q("select 1 from tenants where username=?", u):
+            return _json(h, 409, {"error": "Ese usuario ya existe."})
+        try:
+            app.q("insert into users(tenant_id,username,pw_hash,role,created) values(?,?,?,?,?)", t["id"], u, app.hash_pw(pw), role, time.time())
+        except Exception:  # UNIQUE
+            return _json(h, 409, {"error": "Ese usuario ya existe."})
+        return _json(h, 201, {"ok": True})
+    m = re.fullmatch(r"/api/members/(\d+)/delete", path)
+    if m and method == "POST":
+        app.q("delete from users where id=? and tenant_id=?", int(m.group(1)), t["id"])
+        return _json(h, 200, {"ok": True})
+    return None
 
 
 def _admin(h, app, method, path, f):
@@ -100,6 +146,16 @@ def _admin(h, app, method, path, f):
 
 
 def _tenant(h, app, t, method, path, f):
+    if path.startswith("/api/members"):
+        return _members(h, app, t, method, path, f) or _json(h, 404, {"error": "not found"})
+    if path == "/api/team" and method == "POST":  # team WhatsApp numbers: added + promoted to admin in new launch groups
+        nums = app.groups.phones(str(f.get("numbers") or ""))[:20]
+        app.q("update tenants set team_numbers=? where id=?", ", ".join("+" + n for n in nums) or None, t["id"])
+        return _json(h, 200, {"ok": True, "numbers": len(nums)})
+    m = re.fullmatch(r"/api/launches/([a-z0-9-]{1,40})/team", path)
+    if m and method == "POST":  # apply the team to the existing groups of a launch (background, paced)
+        threading.Thread(target=app.groups.apply_team_launch, args=(t, m.group(1)), daemon=True).start()
+        return _json(h, 202, {"ok": True})
     if path == "/api/users" and method == "GET":  # GHL users of the location, for 'Asignar a'
         users = app.ghl_users(t)
         return _json(h, 200, {"users": users}) if users is not None else _json(h, 502, {"error": "GHL no deja leer los usuarios de la subcuenta."})

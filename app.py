@@ -309,6 +309,10 @@ create table if not exists launches(id integer primary key, tenant_id integer, s
 create table if not exists launch_groups(launch_id integer, jid text, invite text, n integer default 1, checked real default 0,
   created real, primary key(launch_id, jid));
 create table if not exists trigger_subs(id text primary key, tenant_id integer, target_url text, created real);
+create table if not exists users(id integer primary key, tenant_id integer, username text unique, pw_hash text,
+  role text default 'operator', created real);
+create table if not exists schedules(id integer primary key, tenant_id integer, target text, text text, image text, at real,
+  status text default 'pending', created_by text, created real, result text);
 create table if not exists group_events(tenant_id integer, jid text, event text, phone text, name text, at real);
 create index if not exists group_events_t on group_events(tenant_id, at);
 """)
@@ -322,7 +326,9 @@ for tbl, col in (("devices", "mode text default 'qr'"), ("tenants", "oauth_acces
                  ("tenants", "groups integer default 0"),  # 1 = WhatsApp groups go to GHL (one contact per group)
                  ("tenants", "group_hook text"),
                  ("group_events", "lid text default ''"),
-                 ("launch_groups", "gone integer default 0"),  # 1 = linked number not in it: link skips it  # @lid of the participant: resolves later leaves  # URL that gets every group message as JSON (GHL Inbound Webhook trigger)
+                 ("launch_groups", "gone integer default 0"),
+                 ("tenants", "team_numbers text"),  # team WhatsApp numbers added + promoted to admin in new launch groups
+                 ("launch_groups", "team_issues text"),  # JSON {number: reason} the team could not be added/promoted  # 1 = linked number not in it: link skips it  # @lid of the participant: resolves later leaves  # URL that gets every group message as JSON (GHL Inbound Webhook trigger)
                  # per-device options
                  ("devices", "main integer default 0"),  # device for new outbound conversations (else the first one)
                  ("devices", "assigned_user text"),  # GHL user id set as assignedTo on contacts the bridge creates
@@ -725,7 +731,7 @@ def handle_inbound(instance, payload):
     t = q("select * from tenants where id=?", dev["tenant_id"])[0]
     if is_group(msg["phone"]) and (t["group_hook"] or groups.has_subs(t)) and not msg.get("event") and claim("hook:" + (msg["wa_id"] or secrets.token_hex(6))):
         groups.fire_hook(t, dev, msg)  # workflow trigger for group messages, also when groups stay out of the CRM
-    if is_group(msg["phone"]) and not t["groups"]:
+    if is_group(msg["phone"]) and not t["groups"] and not groups.is_launch(t, msg["phone"]):  # launch groups always sync
         return  # groups are opt-in per tenant (a personal number would flood the CRM)
     if held(t, msg["phone"]):
         return  # parallel run with another WhatsApp app: real contacts are still handled there
@@ -1322,6 +1328,17 @@ class H(BaseHTTPRequestHandler):
             return json.loads(raw or b"{}")
         return {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()}
 
+    def member(self):
+        """Tenant session -> (tenant row, "admin"|"operator", username), or (None, None, None). The tenant's own login
+        (t:<id>) is the first admin; invited panel users are u:<id>."""
+        w = self.who() or ""
+        if w.startswith("t:"):
+            t = self.tenant()
+            return (t, "admin", t["username"]) if t else (None, None, None)
+        u = w.startswith("u:") and q("select * from users where id=?", int(w[2:]))
+        t = u and q("select * from tenants where id=?", u[0]["tenant_id"])
+        return (t[0], u[0]["role"], u[0]["username"]) if t else (None, None, None)
+
     def tenant(self):
         w = self.who()
         if w and w.startswith("t:"):
@@ -1507,10 +1524,10 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, "ok", "text/plain")
         if path == "/login":
             ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
-            if throttled(ip):
-                return self.send(429, page("Entrar", "<p class=bad>Demasiados intentos. Espera 15 min.</p>"))
             f = self.form()
-            u, pw = f.get("u", ""), f.get("p", "")
+            u, pw = str(f.get("u", ""))[:80], f.get("p", "")
+            if throttled(ip) or throttled("user:" + u):
+                return self.send(429, page("Entrar", "<p class=bad>Demasiados intentos. Espera 15 min.</p>"))
             who = None
             if ADMIN_PASS and hmac.compare_digest(u, ADMIN_USER) and hmac.compare_digest(pw, ADMIN_PASS):
                 who = "admin"
@@ -1518,11 +1535,17 @@ class H(BaseHTTPRequestHandler):
                 r = q("select * from tenants where username=?", u)
                 if r and check_pw(pw, r[0]["pw_hash"]):
                     who = f"t:{r[0]['id']}"
+                else:  # panel users invited by the tenant admin
+                    r = q("select * from users where username=?", u)
+                    if r and check_pw(pw, r[0]["pw_hash"]):
+                        who = f"u:{r[0]['id']}"
             if not who:
-                n, _ = _fails.get(ip, (0, 0))
-                _fails[ip] = (n + 1, time.time())
+                for k in (ip, "user:" + u):  # an attacker rotating IPs still hits the per-username limit
+                    n, _ = _fails.get(k, (0, 0))
+                    _fails[k] = (n + 1, time.time())
                 return self.send(401, page("Entrar", "<p class=bad>Usuario o contraseña incorrectos.</p><a href=/login>Reintentar</a>"))
             _fails.pop(ip, None)
+            _fails.pop("user:" + u, None)
             return self.redirect("/", f"s={sign(who)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200")
         if path == "/logout":
             return self.redirect("/login", "s=; Max-Age=0; Path=/")
@@ -1857,5 +1880,7 @@ if __name__ == "__main__":
     threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=ensure_webhooks, daemon=True).start()
     threading.Thread(target=device_watchdog, daemon=True).start()
+    threading.Thread(target=groups.backfill_launch_contacts, daemon=True).start()
+    threading.Thread(target=groups.scheduler, daemon=True).start()
     log("listening :8000")
     ThreadingHTTPServer(("0.0.0.0", 8000), H).serve_forever()

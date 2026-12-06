@@ -26,6 +26,13 @@ one SQLite file. WhatsApp runs on [Evolution API](https://github.com/EvolutionAP
 - **Groups panel**: known groups with members, joins/leaves in the last 7 days, launch link, member CSV export and the
   workflow action URL. Group metadata is fetched per known group only, lazily, cached 10 min (never `fetchAllGroups`,
   which made WhatsApp answer `rate-overlimit`).
+- **Launch groups as CRM contacts from minute one** (tags `whatsapp-grupo` + `lanzamiento:<slug>`), backfilled at boot.
+- **Team admins for launches**: a per-tenant list of team numbers is added and promoted to admin in each new launch group
+  (and on demand for existing ones); numbers that can't be added (privacy, not on WhatsApp) are reported in the panel.
+- **Panel users per sub-account**: `admin` and `operator` roles (operators view groups and schedule sends, no settings),
+  login throttled per IP and per username.
+- **Scheduled broadcasts**: text + optional image to all groups of a launch or one group at a Madrid date/time, stored in
+  sqlite (survives restarts), sent with the anti-ban pacing and recorded in each group's GHL conversation.
 - **Link by QR or pairing code** from a web panel (`/app`, light/dark, mobile-first), several numbers per sub-account.
 - **GHL custom conversation provider**: WhatsApp gets its own channel in the composer, and/or an SMS-type provider you can
   set as the sub-account's default SMS provider so workflows and bulk SMS go out over WhatsApp.

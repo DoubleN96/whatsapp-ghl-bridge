@@ -177,8 +177,101 @@ def launch_url(t, slug):
 def new_launch_group(L, dev, k):
     jid, inv, err = create_group(dev, f"{L['name']} #{k}", [], L["announce"])
     if jid:
-        _app().q("insert into launch_groups(launch_id,jid,invite,n,checked,created) values(?,?,?,1,?,?)", L["id"], jid, inv, time.time(), time.time())
+        a = _app()
+        a.q("insert into launch_groups(launch_id,jid,invite,n,checked,created) values(?,?,?,1,?,?)", L["id"], jid, inv, time.time(), time.time())
+        t = a.q("select * from tenants where id=?", L["tenant_id"])[0]
+        threading.Thread(target=after_create, args=(t, dev, jid, L["slug"]), daemon=True).start()  # the link answers at once
     return jid, inv, err
+
+
+def after_create(t, dev, jid, slug):
+    try:
+        launch_contact(t, dev, jid, slug)
+        apply_team(t, dev, jid)
+    except Exception as e:
+        _app().log("launch group setup error", jid, repr(e)[:200])
+
+
+def launch_contact(t, dev, jid, slug):
+    """Launch group -> its GHL contact «Grupo · <name> #n» right away (not at the first message), tagged lanzamiento:<slug>,
+    so join/leave notes and messages land from minute one. Idempotent: an existing contact only gets the tag."""
+    a = _app()
+    with a.contact_lock(t["id"], jid):
+        cid, conv = a.ensure_contact(t, dev, jid, "")
+    if cid:
+        a.ghl(t, "POST", f"/contacts/{cid}/tags", {"tags": [f"lanzamiento:{slug}"]})
+    a.log("launch contact", t["id"], jid, cid)
+    return cid
+
+
+TEAM_WHY = {"403": "su privacidad no deja que le añadan", "408": "salió hace poco de este grupo",
+            "400": "no está en WhatsApp", "404": "no está en WhatsApp", "401": "WhatsApp no deja añadirle"}
+
+
+def team_report(nums, st, r):
+    """Evolution updateParticipant answer -> {number: None (ok) | reason}. Baileys gives [{status, jid}] per participant;
+    matched by number, else by position (a reply jid can be an @lid)."""
+    if st not in (200, 201):
+        return {n: f"error de WhatsApp ({st})" for n in nums}
+    items = [x for x in (r or {}).get("updateParticipants") or [] if isinstance(x, dict)] if isinstance(r, dict) else []
+    by = {re.sub(r"\D", "", str(x.get("jid") or "").split("@")[0]): str(x.get("status")) for x in items}
+    out = {}
+    for i, n in enumerate(nums):
+        s = by.get(n) or (str(items[i].get("status")) if len(items) == len(nums) else "200")
+        out[n] = None if s in ("200", "409") else TEAM_WHY.get(s, f"no se pudo añadir ({s})")
+    return out
+
+
+def apply_team(t, dev, jid):
+    """Tenant's team numbers -> added to one launch group and promoted to admin. Problems (privacy, not on WhatsApp...)
+    are only reported in the panel (team_issues), never worked around with invite messages."""
+    a = _app()
+    own = re.sub(r"\D", "", dev["number"] or "")
+    nums = [n for n in phones(t["team_numbers"] or "") if n != own]
+    if not nums:
+        return {}
+    path = f"/group/updateParticipant/{dev['instance']}?groupJid={_qj(jid)}"
+    rep = team_report(nums, *a.evo("POST", path, {"action": "add", "participants": nums}, timeout=30))
+    ok = [n for n in nums if rep[n] is None]
+    if ok:
+        time.sleep(a.SEND_GAP_S)  # same spacing as messages: two group changes in a row, not a burst
+        st, r = a.evo("POST", path, {"action": "promote", "participants": ok}, timeout=30)
+        for n, why in team_report(ok, st, r).items():
+            rep[n] = why and "añadido, pero no se pudo hacer admin"
+    issues = {n: why for n, why in rep.items() if why}
+    a.q("update launch_groups set team_issues=? where jid=?", a.json.dumps(issues, ensure_ascii=False) if issues else None, jid)
+    a.log("launch team", t["id"], jid, len(nums), "issues", len(issues))
+    return issues
+
+
+def apply_team_launch(t, slug):
+    """Panel button: the team to every live group of a launch, one group at a time."""
+    a = _app()
+    L = a.q("select * from launches where tenant_id=? and slug=?", t["id"], slug)
+    dev = L and a.q("select * from devices where id=?", L[0]["device_id"])
+    if not dev:
+        return
+    for g in a.q("select jid from launch_groups where launch_id=? and not gone order by created", L[0]["id"]):
+        apply_team(t, dev[0], g["jid"])
+        time.sleep(a.SEND_GAP_S)
+
+
+def is_launch(t, jid):
+    return bool(_app().q("select 1 from launch_groups g join launches l on l.id=g.launch_id where l.tenant_id=? and g.jid=?", t["id"], jid))
+
+
+def backfill_launch_contacts():
+    """Boot (after the watchdog stamped live devices): launch groups created before this existed get their contact + tag
+    (findGroupInfos only for groups without a contact, never fetchAll; existing contacts just get the tag again)."""
+    a = _app()
+    time.sleep(90)
+    rows = a.q("select l.tenant_id, l.slug, l.device_id, g.jid from launch_groups g join launches l on l.id=g.launch_id "
+               "where not g.gone")
+    for r in rows:
+        t, dev = a.q("select * from tenants where id=?", r["tenant_id"]), a.q("select * from devices where id=?", r["device_id"])
+        if t and dev and live(dev[0]):
+            launch_contact(t[0], dev[0], r["jid"], r["slug"])
+            time.sleep(2)
 
 
 def join_target(L, dev, now=None):
@@ -541,11 +634,12 @@ def known_groups(t):
     devs = {d["id"]: d for d in a.q("select * from devices where tenant_id=?", t["id"])}
     main = a.main_device(list(devs.values())) if devs else None
     out, k = {}, {}
-    for r in a.q("select l.slug, l.name, l.device_id, l.cap, g.jid, g.n from launch_groups g join launches l on l.id=g.launch_id "
-                 "where l.tenant_id=? order by l.id, g.created", t["id"]):
+    for r in a.q("select l.slug, l.name, l.device_id, l.cap, g.jid, g.n, g.gone, g.team_issues from launch_groups g "
+                 "join launches l on l.id=g.launch_id where l.tenant_id=? order by l.id, g.created", t["id"]):
         k[r["slug"]] = k.get(r["slug"], 0) + 1
         out[r["jid"]] = {"jid": r["jid"], "name": f"{r['name']} #{k[r['slug']]}", "members": r["n"], "contact_id": None,
                          "launch": {"name": r["name"], "slug": r["slug"], "cap": r["cap"], "link": launch_url(t, r["slug"])},
+                         "gone": bool(r["gone"]), "team_issues": a.json.loads(r["team_issues"]) if r["team_issues"] else {},
                          "_dev": devs.get(r["device_id"]) or main}
     for r in a.q("select phone, contact_id, device_id from contacts where tenant_id=? and phone like '%@g.us'", t["id"]):
         g = out.setdefault(r["phone"], {"jid": r["phone"], "name": None, "members": None, "launch": None,
@@ -601,6 +695,92 @@ def members_csv(t, jid):
         ph = a.jid_to_phone({"remoteJidAlt": _s(p.get("phoneNumber")), "remoteJid": _s(p.get("id"))}) or ""
         rows.append((ph or "número oculto", names.get(ph, ""), _s(p.get("admin")), cids.get(ph, "") if ph else ""))
     return csv_text(rows)
+
+
+# ---------------------------------------------------------------- scheduled broadcasts (panel)
+
+TZ = "Europe/Madrid"
+
+
+def parse_when(s, now, tz=TZ):
+    """'2026-12-07T10:30' (panel datetime-local, Madrid time) -> epoch, or an error text."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        at = datetime.strptime(str(s)[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=ZoneInfo(tz)).timestamp()
+    except ValueError:
+        return None, "Fecha y hora no válidas."
+    if at < now - 60:
+        return None, "Esa hora ya ha pasado."
+    if at > now + 90 * 86400:
+        return None, "Como mucho 90 días vista."
+    return at, None
+
+
+def schedule_targets(t, target):
+    """'launch:<slug>' (its live groups) | 'group:<jid>' (a known group) -> (device, [jid], label) or (None, [], error)."""
+    a = _app()
+    kind, _, ref = str(target or "").partition(":")
+    if kind == "launch":
+        L = a.q("select * from launches where tenant_id=? and slug=?", t["id"], ref)
+        dev = L and a.q("select * from devices where id=?", L[0]["device_id"])
+        jids = [r["jid"] for r in a.q("select jid from launch_groups where launch_id=? and not gone order by created", L[0]["id"])] if L else []
+        return (dev[0], jids, f"{L[0]['name']} (todos sus grupos)") if dev and jids else (None, [], "Ese lanzamiento no tiene grupos.")
+    g = known_groups(t).get(ref) if kind == "group" else None
+    name = g and (g["name"] or (meta(g["_dev"], ref, fetch=live(g["_dev"]))[0] or {}).get("subject") or "Grupo")
+    return (g["_dev"], [ref], name) if g and g["_dev"] else (None, [], "Ese grupo no existe.")
+
+
+def add_schedule(t, by, f, now=None):
+    a = _app()
+    now = now or time.time()
+    text, image = str(f.get("text") or "").strip()[:4000], str(f.get("image") or "").strip()
+    if not (text or image):
+        return 400, {"error": "Escribe un mensaje o pon una imagen."}
+    if image and not (image.startswith("https://") and a.public_url(image)):
+        return 400, {"error": "La imagen debe ser una URL https pública."}
+    at, err = parse_when(f.get("when"), now)
+    dev, jids, label = schedule_targets(t, f.get("target"))
+    if err or not dev:
+        return 400, {"error": err or label}
+    a.q("insert into schedules(tenant_id,target,text,image,at,created_by,created) values(?,?,?,?,?,?,?)",
+        t["id"], str(f["target"]), text, image or None, at, by, now)
+    return 201, {"ok": True}
+
+
+def list_schedules(t):
+    a = _app()
+    rows = a.q("select * from schedules where tenant_id=? order by (status='pending') desc, at desc limit 50", t["id"])
+    return [{"id": r["id"], "target": r["target"], "label": schedule_targets(t, r["target"])[2] if r["status"] == "pending" else r["target"],
+             "text": r["text"], "image": r["image"], "at": r["at"], "status": r["status"], "by": r["created_by"], "result": r["result"]}
+            for r in rows]
+
+
+def run_schedule(r):
+    a = _app()
+    t = a.q("select * from tenants where id=?", r["tenant_id"])[0]
+    dev, jids, label = schedule_targets(t, r["target"])
+    if not dev:
+        return a.q("update schedules set status='failed', result=? where id=?", label, r["id"])
+    send_groups(t, dev, jids, r["text"], r["image"] or "")  # paced like every send; recorded in each group's GHL conversation
+    a.q("update schedules set status='done', result=? where id=?", f"{len(jids)} grupo(s)", r["id"])
+    a.log("schedule sent", r["id"], len(jids))
+
+
+def scheduler():
+    """Every 20 s: due broadcasts, one at a time. Stored in sqlite, so pending ones survive restarts; one cut mid-send is
+    marked 'interrupted' (never re-sent: a half-sent broadcast twice is worse than a missing tail)."""
+    a = _app()
+    a.q("update schedules set status='interrupted' where status='sending'")
+    while True:
+        for r in a.q("select * from schedules where status='pending' and at<=? order by at", time.time()):
+            a.q("update schedules set status='sending' where id=?", r["id"])
+            try:
+                run_schedule(r)
+            except Exception as e:
+                a.q("update schedules set status='failed', result=? where id=?", type(e).__name__, r["id"])
+                a.log("schedule error", r["id"], repr(e)[:200])
+        time.sleep(20)
 
 
 def selfcheck():
@@ -684,4 +864,18 @@ def selfcheck():
         a.q("delete from group_events where tenant_id=-99")
         a.q("delete from launch_groups where launch_id=?", lid)
         a.q("delete from launches where id=?", lid)
+    # team admins: Baileys statuses per participant (by number, else by position), errors for the whole call
+    rep = team_report(["15555550123", "15551000000", "15555550122"], 200, {"updateParticipants": [
+        {"status": "200", "jid": "15555550123@s.whatsapp.net"}, {"status": "403", "jid": "9@lid"}, {"status": "409", "jid": "8@lid"}]})
+    assert rep == {"15555550123": None, "15551000000": TEAM_WHY["403"], "15555550122": None}
+    assert team_report(["15555550123"], 200, {"updateParticipants": [{"status": "400", "jid": "15555550123@s.whatsapp.net"}]}) == \
+        {"15555550123": "no está en WhatsApp"}
+    assert team_report(["1", "2"], 500, {}) == {"1": "error de WhatsApp (500)", "2": "error de WhatsApp (500)"}
+    # scheduled broadcasts: panel datetime-local in Madrid time
+    base = 1_796_600_000  # 2026-12-06T..Z
+    at, err = parse_when("2026-12-07T10:30", base)
+    assert err is None and at == 1_796_635_800  # 09:30Z (CET = UTC+1)
+    assert parse_when("2026-07-07T10:30", 1_783_000_000)[0] == 1_783_413_000  # summer: 08:30Z (CEST)
+    assert parse_when("ayer", base)[1] and parse_when("2026-12-06T00:00", base)[1] == "Esa hora ya ha pasado."
+    assert parse_when("2027-06-01T10:00", base)[1] == "Como mucho 90 días vista."
     print("groups selfcheck OK")
