@@ -1,0 +1,67 @@
+# Evolution API (WhatsApp via Baileys) + Postgres + Redis + the bridge. Copy .env.example to .env first.
+# Only the bridge publishes a port; put it behind your reverse proxy / TLS (GHL needs a public https URL).
+name: whatsapp-ghl-bridge
+services:
+  evo-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: evo
+      POSTGRES_PASSWORD: ${EVO_POSTGRES_PASSWORD:?set EVO_POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: evolution
+    volumes: [evo-pg:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U evo"], interval: 10s, retries: 10}
+
+  evo-redis:   # holds the Baileys signal keys: AOF on, never evict
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
+    volumes: [evo-redis:/data]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 15s, retries: 5}
+
+  evolution-api:
+    image: evoapicloud/evolution-api:v2.3.7
+    restart: unless-stopped
+    environment:
+      SERVER_URL: http://evolution-api:8080
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?set EVOLUTION_API_KEY in .env}
+      DATABASE_ENABLED: "true"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://evo:${EVO_POSTGRES_PASSWORD}@evo-postgres:5432/evolution?schema=public
+      DATABASE_CONNECTION_CLIENT_NAME: evolution_v2
+      # privacy: keep only what WhatsApp retry receipts need
+      DATABASE_SAVE_DATA_INSTANCE: "true"
+      DATABASE_SAVE_DATA_NEW_MESSAGE: "true"
+      DATABASE_SAVE_MESSAGE_UPDATE: "true"
+      DATABASE_SAVE_DATA_CONTACTS: "false"
+      DATABASE_SAVE_DATA_CHATS: "false"
+      DATABASE_SAVE_DATA_LABELS: "false"
+      DATABASE_SAVE_DATA_HISTORIC: "false"
+      CACHE_REDIS_ENABLED: "true"
+      CACHE_REDIS_URI: redis://evo-redis:6379/6
+      CACHE_REDIS_PREFIX_KEY: evolution_v2
+      CACHE_REDIS_SAVE_INSTANCES: "false"
+      CACHE_LOCAL_ENABLED: "false"
+      # How the linked device shows up in WhatsApp > Linked devices. "Mac OS"/"Desktop" fixes linking
+      # WhatsApp Business accounts (see README, Known issues).
+      CONFIG_SESSION_PHONE_CLIENT: ${CONFIG_SESSION_PHONE_CLIENT:-Mac OS}
+      CONFIG_SESSION_PHONE_NAME: ${CONFIG_SESSION_PHONE_NAME:-Desktop}
+    volumes: [evo-instances:/evolution/instances]
+    depends_on:
+      evo-postgres: {condition: service_healthy}
+      evo-redis: {condition: service_healthy}
+    mem_limit: 1g   # one Baileys socket per linked number (~50 MB each); raise before going past ~15 numbers
+
+  bridge:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      EVOLUTION_URL: http://evolution-api:8080
+      SELF_URL: http://bridge:8000
+      DATA_DIR: /data
+    volumes: [bridge-data:/data]
+    ports: ["${BRIDGE_PORT:-8000}:8000"]
+    depends_on: [evolution-api]
+
+volumes: {evo-pg: {}, evo-redis: {}, evo-instances: {}, bridge-data: {}}
